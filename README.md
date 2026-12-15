@@ -46,7 +46,7 @@ bash install.sh
 # 手动下载对应架构的 tar.gz 和 SHA256SUMS 后离线安装
 bash install.sh --from /path/to/release-assets
 
-# 不自动修改 zshrc，适合其他 shell 或显式 exec 用法
+# 保持 .zshrc 和 .zshenv 不变，适合其他 shell 或显式 exec 用法
 bash install.sh --no-shell
 ```
 
@@ -64,7 +64,7 @@ cd devcache
 python3 devcache.py install
 ```
 
-`setup` 会创建 `外盘/DevCaches/devcache-用户名/` 并按 UUID 绑定，启用当前已安装且已适配的工具。不会自动复制或删除旧缓存。zsh 配置追加独立的 `source` 块，并在 `~/.config/devcache/backups/` 保存修改前备份。
+`setup` 会创建 `外盘/DevCaches/devcache-用户名/` 并按 UUID 绑定，启用当前已安装且已适配的工具。不会自动复制或删除旧缓存。安装时在 `.zshrc` 和 `.zshenv` 写入独立的托管块，并在 `~/.config/devcache/backups/` 保存修改前备份。升级后请退出旧菜单并重新运行 `devcache`。
 
 打开新终端，或按安装输出运行一次 `source ~/.local/share/devcache/shell.zsh`。以后可直接运行 `devcache` 打开交互菜单。
 
@@ -92,7 +92,7 @@ devcache uninstall --purge             # 再移除 devcache 命令和运行时�
 | --- | --- | --- | --- |
 | npm/npx | `npm config get cache` | `npm_config_cache` | 下载缓存、npx 缓存；不改全局安装 prefix |
 | Go/GVM | `go env -json GOCACHE GOMODCACHE` | `GOCACHE` / `GOMODCACHE` | 编译缓存、模块缓存；回退时使用当前 GOPATH，不固定旧 GVM 版本 |
-| pnpm 10 | 版本及 `config get cache-dir` | `npm_config_cache_dir` | 全局 cacheDir；不移动 store 或已有项目依赖 |
+| pnpm 10 / 11 | 版本及 `config get cache-dir` | `npm_config_cache_dir` / `PNPM_CONFIG_CACHE_DIR` | 兼容项目指定版本，保留 store 和已有项目依赖 |
 | uv | `uv cache dir` | `UV_CACHE_DIR` | 依赖缓存；不改 Python 安装目录或虚拟环境 |
 | pip/pip3 | `pip cache dir` | `PIP_CACHE_DIR` | 下载和 wheel 缓存；不改包安装位置 |
 | Homebrew | `brew --cache` | `HOMEBREW_CACHE` | 下载缓存；不改 Cellar、Caskroom 或已安装软件 |
@@ -104,7 +104,7 @@ pnpm 的 `~/Library/Caches/pnpm` 和 `~/Library/pnpm/store` 是两回事。本�
 
 ## 工作方式和边界
 
-- 提供 PATH shim 和 zsh 函数；zsh 函数在 `nvm use`、`gvm use` 改变 PATH 后仍可生效，真实程序每次从当前 PATH 解析，不锁死版本。
+- 提供 PATH shim 和 zsh 函数，每次从当前 PATH 解析真实程序。对非交互 `zsh -lc`，`.zshenv` 仅在 Go 代理启用且没有同名函数时定义 `go`，脚本将 `$GOROOT/bin` 提至 PATH 首位后仍能切换。显式设置的 `GOCACHE`、`GOMODCACHE` 各自保留。
 - 不向 `.npmrc`、Go env 文件或其他工具配置永久写入外盘绝对路径，也不把本地缓存目录改成软链接。手动回内盘恢复原来配置，包括用户自定义路径。
 - 子命令继承的受管理缓存环境会先还原再决定位置，防止父命令遗留的外盘变量破坏缺盘回退。明确传入的工具命令行参数仍以该工具的优先级为准。
 - 外盘创建目录先验证 UUID、外部介质属性和真实挂载点，再通过卷目录描述符创建子目录；拒绝符号链接目标，避免缺盘后在内盘 `/Volumes` 下创建假缓存目录。
@@ -112,7 +112,9 @@ pnpm 的 `~/Library/Caches/pnpm` 和 `~/Library/pnpm/store` 是两回事。本�
 - shell 接管作用于新打开或重新加载配置的终端；已运行的 IDE、守护进程及绝对路径调用可能绕过 PATH shim。可用 `devcache exec -- <命令>` 显式启动并注入所选缓存配置。`python -m pip` 也使用此入口。
 - `copy` 保留原件、忽略外盘已有文件，再通过 rsync 内容校验；有冲突/变化时停止，不进入清理。复制前应结束安装和编译任务。不同时间生成的缓存可能冲突，可保留双份缓存并按需重建。
 - 清理先展示具体路径和占用，再默认拒绝确认；非交互模式必须显式 `--yes`。原生 Go/uv/pip 清理命令直接指定原缓存位置；npm 仅删除已知缓存子目录，保留其他文件。Homebrew 只清下载目录，不调用会清除旧安装版本的 `brew cleanup`。
-- 清理仅接受已知的用户内盘缓存路径，拒绝项目、过宽目录、目录符号链接和未知自定义路径。受管理命令运行期间禁止缓存维护；通过其他入口启动的旧进程无法统一加锁，执行维护前请结束它们。
+- 清理仅接受已知的用户内盘缓存路径，拒绝项目、过宽目录、目录符号链接和未知自定义路径。清理预览和 `status --sizes` 的“最近写入”取目录下普通文件的最新修改时间，仅供参考。npm 探测日志使用临时目录。
+- 每条受管理命令按启动时选择的工具和缓存位置持锁。使用外盘时可同时清理内盘。内盘任务或缺盘回退会保护对应内盘缓存，切回外盘也要等这些任务结束。显式覆盖缓存路径时可能同时保护两边。复制需要独占相关工具的两边缓存。整批锁全部获取后才开始删除，冲突时尽可能显示 PID、命令摘要、运行时长和工作目录。可用 `devcache clean --tools uv` 单独清理。
+- 绕过代理的进程无法统一加锁。升级 0.1.0 前请先结束旧版受管理命令，避免新版本漏掉旧锁。对直接调用真实二进制、显式修改子进程配置的脚本，请在清理前确认它们没有使用目标内盘路径。
 - `du` 显示目录分配空间，APFS 克隆、快照或硬链接可能使实际释放空间不同。
 - 升级通过新运行时目录和原子替换入口进行，保留旧运行时供已运行任务完成；`uninstall --purge` 会删除这些 devcache 运行时，不删除开发缓存。
 
@@ -122,6 +124,8 @@ pnpm 的 `~/Library/Caches/pnpm` 和 `~/Library/pnpm/store` 是两回事。本�
 
 ```sh
 python3 -m unittest discover -s tests -v
+# 已配置外盘和 uv 的 Mac 可选，在临时用户目录和外盘临时目录中实测并发
+python3 tests/live_concurrency.py
 ```
 
 测试使用临时文件和模拟卷，不删除用户缓存、不卸载真实磁盘。覆盖缺盘、回插、改名、同名不同 UUID、假挂载点、只读卷、嵌套环境回退、动态版本 PATH、未安装/失效工具、复制冲突、清理确认/范围、维护锁及安装/卸载幂等。

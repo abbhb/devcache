@@ -22,7 +22,7 @@ For macOS Apple Silicon and Intel. Native packages include a runtime: **no Pytho
 curl -fsSL https://raw.githubusercontent.com/abbhb/devcache/main/install.sh | bash
 ```
 
-The installer downloads the correct architecture from GitHub Releases and verifies its SHA-256 checksum. It installs per-user files and backs up `.zshrc` before adding shell integration. It does not bind a drive or remove cache data automatically.
+The installer downloads the correct architecture from GitHub Releases and verifies its SHA-256 checksum. It installs per-user files and backs up `.zshrc` and `.zshenv` before adding shell integration. It does not bind a drive or remove cache data automatically. Finish managed v0.1.0 commands before upgrading, then reopen any old menus.
 
 Open a new terminal, run `devcache`, and choose the external-drive setup option. Console messages and the interactive menu are currently in Chinese; all subcommands below are available directly.
 
@@ -55,7 +55,7 @@ Download and inspect `install.sh` first if preferred. The installer also accepts
 | --- | --- | --- |
 | npm / npx | npm cache directory | Global installation prefix and Node versions |
 | Go / GVM | `GOCACHE`, `GOMODCACHE` | Go versions, `GOPATH`, project source |
-| pnpm 10 | `cacheDir` | pnpm store and existing project dependencies |
+| pnpm 10 and 11 | `cacheDir` via `npm_config_cache_dir` and `PNPM_CONFIG_CACHE_DIR` | pnpm store and existing project dependencies |
 | uv | `UV_CACHE_DIR` | Python installations and virtual environments |
 | pip / pip3 | `PIP_CACHE_DIR` | Installed packages and environments |
 | Homebrew | `HOMEBREW_CACHE` | Cellar, Caskroom and installed software |
@@ -69,9 +69,13 @@ Two independent cache locations are used; there is no background synchronization
 
 Terminal integration uses both PATH shims and zsh functions, resolving the real command from the current PATH each time so NVM/GVM version changes still work. Existing IDE processes and absolute executable paths can bypass this integration; use `devcache exec -- COMMAND` to explicitly launch a process with managed cache settings. A missing drive restores the original environment/configuration rather than pinning one previously detected GVM cache path.
 
+In noninteractive zsh, the managed `.zshenv` block defines only the Go wrapper when enabled and no existing Go function is present. Prepending `$GOROOT/bin` still selects the real toolchain. Explicit `GOCACHE` and `GOMODCACHE` settings are preserved individually. Use `--no-shell` to leave both startup files alone.
+
 pnpm's `~/Library/Caches/pnpm` cache and its package store are different. The store remains in place to avoid store-affinity problems in existing projects. uv may copy instead of link packages when its cache and virtual environment are on different filesystems, making installs slower.
 
-Cleanup requires explicit confirmation and is limited to recognized internal cache paths. Symlinked roots, project roots and broad or unknown custom paths are rejected. npm cleanup only removes `_cacache`, `_npx` and `_logs`; Homebrew cleanup only removes downloads. The tool does not uninstall old Homebrew packages. Stop installation/build tasks before copying or cleaning; locks cover commands started through devcache, not unrelated processes.
+Cleanup requires explicit confirmation and is limited to recognized internal cache paths. Symlinked roots, project roots and broad or unknown custom paths are rejected. npm cleanup only removes `_cacache`, `_npx` and `_logs`. Homebrew cleanup only removes downloads. Scans isolate npm probe logs. Previews and `status --sizes` show the newest regular file modification time in each internal cache.
+
+Locks follow the tool and cache location selected at launch. External jobs allow internal cleanup. Internal jobs, including fallback, protect their internal cache even after reconnecting. Explicit overrides may protect both sides. Copy needs both sides. A lock conflict aborts the whole batch before deletion, with PID, command summary, elapsed time and working directory when available. Check for unmanaged processes and custom child settings separately. Run `python3 tests/live_concurrency.py` on a configured Mac with uv to exercise these cases with disposable caches.
 
 ## Uninstall
 

@@ -268,13 +268,158 @@ class CacheTests(unittest.TestCase):
         self.assertTrue((cache / "payload").exists())
         self.assertFalse((root / "npm/personal-file").exists())
 
-    def test_new_pnpm_major_after_version_switch_is_not_silently_routed(self):
-        self.make_tool("pnpm", "print('11.0.0')")
-        self.app.save({"version": 1, "mode": "external", "disk": None, "tools": ["pnpm"]})
-        with patch("devcache.subprocess.Popen") as popen, patch.object(self.app, "probe", return_value="11.0.0"):
-            popen.return_value.wait.return_value = 0
-            self.app.run(["pnpm", "--version"])
-            self.assertNotIn("npm_config_cache_dir", popen.call_args.kwargs["env"])
+    def test_external_run_allows_clean_but_not_copy_even_after_mode_switch(self):
+        config = self.setup_npm()
+        internal = self.home / ".npm/_cacache"
+        internal.mkdir(parents=True)
+        external = self.app.external_root(config) / "npm/keep"
+        external.write_text("external")
+
+        def during_run(argv, env):
+            self.assertEqual(env["npm_config_cache"], str(external.parent))
+            self.app.use("internal")
+            with self.assertRaisesRegex(devcache.Error, "外盘 npm"):
+                self.app.copy()
+            self.app.clean(yes=True)
+            self.assertFalse(internal.exists())
+            self.assertEqual(external.read_text(), "external")
+            return 0
+
+        with patch.object(self.app, "execute", side_effect=during_run), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.app.run(["npm", "test"]), 0)
+
+    def test_fallback_holds_internal_lock_even_after_disk_returns(self):
+        self.setup_npm()
+        self.disks.online = False
+        internal = self.home / ".npm/_cacache"
+        internal.mkdir(parents=True)
+
+        def during_run(argv, env):
+            self.assertNotIn("npm_config_cache", env)
+            self.disks.online = True
+            with self.assertRaisesRegex(devcache.Error, "内盘 npm"):
+                self.app.clean(yes=True)
+            self.assertTrue(internal.exists())
+            return 0
+
+        with patch.object(self.app, "execute", side_effect=during_run), contextlib.redirect_stdout(io.StringIO()):
+            self.app.run(["npm", "test"])
+            self.app.clean(yes=True)
+            self.assertFalse(internal.exists())
+
+    def test_locks_cover_entire_batch_before_first_deletion(self):
+        self.setup_npm()
+        self.make_tool("uv", f"print({str(self.home / '.cache/uv')!r})")
+        internal = self.home / ".npm/_logs"
+        internal.mkdir(parents=True)
+        with contextlib.redirect_stdout(io.StringIO()), self.app.cache_locks([("internal", "uv")]):
+            with self.assertRaisesRegex(devcache.Error, "内盘 uv"):
+                self.app.clean(["npm", "uv"], yes=True)
+            self.assertTrue(internal.exists())
+            self.app.clean(["npm"], yes=True)
+            self.assertFalse(internal.exists())
+
+    def test_during_clean_fallback_and_cli_override_are_blocked(self):
+        self.setup_npm()
+        with self.app.maintenance([{"id": "npm"}]), patch.object(self.app, "execute", return_value=0) as run:
+            self.assertEqual(self.app.run(["npm", "test"]), 0)
+            with self.assertRaisesRegex(devcache.Error, "内盘 npm"):
+                self.app.run(["npm", "--cache=/private/tmp/custom", "test"])
+            self.disks.online = False
+            with self.assertRaisesRegex(devcache.Error, "内盘 npm"):
+                self.app.run(["npm", "test"])
+            self.assertEqual(run.call_count, 1)
+
+    def test_lock_diagnostics_do_not_expose_unknown_arguments(self):
+        ps = "02:12 /bin/devcache --home /user name run uv run python -m pytest --token=hidden"
+        with patch("devcache.subprocess.run") as query:
+            query.side_effect = [subprocess.CompletedProcess([], 0, text) for text in
+                                 ("p1234056\n", ps, "p1234056\nfcwd\nn/path with spaces")]
+            result = devcache.lock_owners(self.home / "internal-uv.lock")
+        for part in ("PID 1234056", "uv run python -m pytest", "02:12", "/path with spaces"):
+            self.assertIn(part, result)
+        self.assertNotIn("hidden", result)
+
+    def test_pnpm_project_version_and_both_environment_names(self):
+        self.make_tool("pnpm", """import os, sys
+if sys.argv[1:] == ['--version']:
+    print('10.1.0' if os.getcwd().endswith('home with spaces') else '11.24.0')
+else:
+    print('undefined')
+""")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.app.setup("TestSSD", ["pnpm"])
+        path = str(self.app.external_root(self.app.load()) / "pnpm")
+        with patch.object(self.app, "execute", return_value=0) as run:
+            for all_tools in (False, True):
+                self.app.run(["pnpm", "test"], all_tools)
+                env = run.call_args.args[1]
+                self.assertEqual(env["npm_config_cache_dir"], path)
+                self.assertEqual(env["PNPM_CONFIG_CACHE_DIR"], path)
+                self.assertNotIn("PNPM_CONFIG_CACHE_DIR", devcache.base_environment(env))
+        with patch.object(self.app, "probe", side_effect=["11.24.0", "undefined", "store"]):
+            row = self.app.scan_one("pnpm")
+            self.assertTrue(row["available"])
+            self.assertEqual(row["targets"][0]["env"], "PNPM_CONFIG_CACHE_DIR")
+        with patch.object(self.app, "probe", return_value="12.0.0"):
+            self.assertFalse(self.app.scan_one("pnpm")["available"])
+            with patch.object(self.app, "execute", return_value=0) as run:
+                self.app.run(["pnpm", "--version"])
+                self.assertNotIn("npm_config_cache_dir", run.call_args.args[1])
+                self.assertNotIn("PNPM_CONFIG_CACHE_DIR", run.call_args.args[1])
+
+    def test_latest_write_uses_nested_files_and_excludes_symlinks(self):
+        self.setup_npm()
+        cached = self.home / ".npm/_cacache/sub/file"
+        cached.parent.mkdir(parents=True)
+        cached.write_text("data")
+        os.utime(cached, (1700000000, 1700000000))
+        (cached.parent / "link").symlink_to(self.bin, target_is_directory=True)
+        expected = devcache.dt.datetime.fromtimestamp(1700000000).astimezone().isoformat()
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            self.app.clean(dry_run=True)
+            data = self.app.report(sizes=True, as_json=True)
+        self.assertIn("最近写入 " + expected, output.getvalue())
+        self.assertEqual(data["tools"][0]["targets"][0]["internal_last_write"], expected)
+
+    def test_probe_isolates_npm_logs(self):
+        self.add_npm()
+        with patch("devcache.subprocess.run", return_value=subprocess.CompletedProcess([], 0, "ok")) as run:
+            self.app.probe("npm", "config", "get", "cache")
+            env = run.call_args.kwargs["env"]
+            self.assertEqual(env["npm_config_logs_max"], "0")
+            self.assertFalse(Path(env["npm_config_logs_dir"]).exists())
+            self.assertNotIn("npm_config_logs_dir", self.app.env)
+
+    def test_go_explicit_test_caches_survive_routing(self):
+        self.make_tool("go", """print('{"GOCACHE":"/build","GOMODCACHE":"/mod"}')""")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.app.setup("TestSSD", ["go"])
+        self.app.env.update(GOCACHE="/isolated/cache", GOMODCACHE="/isolated/mod")
+        with patch.object(self.app, "execute", return_value=0) as run:
+            self.app.run(["go", "test"])
+            env = run.call_args.args[1]
+        self.assertEqual(env["GOCACHE"], "/isolated/cache")
+        self.assertEqual(env["GOMODCACHE"], "/isolated/mod")
+
+    def test_noninteractive_go_function_survives_path_reordering_and_uninstalls(self):
+        self.make_tool("go", """print('{"GOCACHE":"/build","GOMODCACHE":"/mod"}')""")
+        rc = self.home / ".zshenv"
+        rc.write_text("# original\n")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.app.setup("TestSSD", ["go"])
+            self.app.install()
+            self.app.install()
+        self.assertEqual(rc.read_text().count(devcache.START), 1)
+        self.app.launcher.write_text('#!/bin/sh\nprintf "intercepted %s\\n" "$*"\n')
+        env = dict(os.environ, ZDOTDIR=str(self.home), HOME=str(self.home), GOROOT=str(self.root))
+        cp = subprocess.run(["/bin/zsh", "-lc", 'export PATH="$GOROOT/bin:$PATH"; go test ./...'],
+                            env=env, capture_output=True, text=True, check=True)
+        self.assertIn("intercepted run go test ./...", cp.stdout)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.app.uninstall()
+        self.assertIn("# original", rc.read_text())
+        self.assertNotIn(devcache.START, rc.read_text())
 
     def test_go_cleanup_calls_native_program_with_each_internal_target(self):
         self.make_tool("go")
@@ -358,6 +503,7 @@ class CacheTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             self.app.install(no_shell=True)
         self.assertFalse((self.home / ".zshrc").exists())
+        self.assertFalse((self.home / ".zshenv").exists())
         env = dict(os.environ)
         env.pop("DEVCACHE_STATE_DIR", None)
         cp = subprocess.run([str(self.app.launcher), "--version"], env=env, capture_output=True, text=True)
@@ -372,6 +518,25 @@ class CacheTests(unittest.TestCase):
             self.app.install()
             self.app.install()
         self.assertEqual(before, self.app.config_path.read_bytes())
+
+    def test_upgrade_does_not_lose_old_unscoped_locks(self):
+        self.setup_npm()
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.app.install()
+        manifest = self.app.shell_path.parent / "install.json"
+        manifest.write_text('{"version": "0.1.0"}')
+        with self.app.lock(), self.assertRaisesRegex(devcache.Error, "全局配置"):
+            self.app.install()
+        self.assertEqual(json.loads(manifest.read_text())["version"], "0.1.0")
+
+    def test_exec_protects_all_tools_during_fallback(self):
+        config = self.setup_npm()
+        config["tools"].append("uv")
+        self.app.save(config)
+        self.make_tool("python")
+        self.disks.online = False
+        with self.app.maintenance([{"id": "uv"}]), self.assertRaisesRegex(devcache.Error, "内盘 uv"):
+            self.app.run(["python", "script.py"], all_tools=True)
 
     def test_install_and_uninstall_preserve_zshrc_symlink(self):
         self.setup_npm()

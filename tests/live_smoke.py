@@ -37,6 +37,7 @@ def main():
         cfg = state / "config.json"
         cfg.write_text(json.dumps(config))
         env = dict(os.environ, DEVCACHE_STATE_DIR=str(state), GOTOOLCHAIN="local",
+                   npm_config_logs_dir=str(state / "npm-logs"), npm_config_logs_max="0",
                    HOMEBREW_NO_AUTO_UPDATE="1", HOMEBREW_NO_ANALYTICS="1",
                    COREPACK_ENABLE_NETWORK="0")
 
