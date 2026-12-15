@@ -13,7 +13,7 @@ usage() {
 Usage: bash install.sh [options]
   --version vX.Y.Z   Install a specific release (default: latest)
   --home DIRECTORY  Install for this user root (default: current home)
-  --no-shell        Do not change .zshrc
+  --no-shell        Do not change .zshrc or .zshenv
   --from DIRECTORY  Install from local release assets, with SHA256SUMS
   -h, --help        Show this help
 

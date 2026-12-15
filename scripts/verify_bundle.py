@@ -19,6 +19,8 @@ def main():
         home.mkdir()
         rc = home / ".zshrc"
         rc.write_text("# existing shell settings\n")
+        zshenv = home / ".zshenv"
+        zshenv.write_text("# existing noninteractive settings\n")
         cache = home / "Library/Caches/keep-this"
         cache.mkdir(parents=True)
         (cache / "data").write_text("preserve cache data")
@@ -40,6 +42,7 @@ def main():
         run(str(binary), "--home", str(home), "install")
         assert config.read_text() == content
         assert rc.read_text().count("# >>> devcache >>>") == 1
+        assert zshenv.read_text().count("# >>> devcache >>>") == 1
         status = json.loads(run(str(launcher), "status", "--json"))
         assert status["effective"] == "internal" and status["disk"] is None
         run(str(launcher), "uninstall", "--purge")
@@ -48,6 +51,8 @@ def main():
         assert config.exists()
         assert "# existing shell settings" in rc.read_text()
         assert "# >>> devcache >>>" not in rc.read_text()
+        assert "# existing noninteractive settings" in zshenv.read_text()
+        assert "# >>> devcache >>>" not in zshenv.read_text()
         assert (cache / "data").read_text() == "preserve cache data"
         assert list((home / ".config/devcache/backups").iterdir())
     print("Native first install / upgrade / removal passed; user caches and settings retained.")

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.0] - Unreleased
+
+- Allow internal cleanup during external jobs with per-tool locks, preserve fallback and copy protection, and identify conflicts.
+- Support pnpm 10 and 11 in version-pinned projects and route Go after PATH changes in noninteractive zsh.
+- Show the latest internal cache file modification time and keep npm discovery logs out of user caches.
+- Add a real-volume concurrency check with disposable uv caches.
+
 ## [0.1.0] - 2026-11-17
 
 Initial public release.

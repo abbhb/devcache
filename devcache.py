@@ -19,11 +19,12 @@ import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 START = "# >>> devcache >>>"
 END = "# <<< devcache <<<"
 MARKER = ".devcache-volume.json"
 META = "_DEVCACHE_ENV"
+SUPPORTED_MAJORS = {"pnpm": ("10", "11"), "yarn": ("1",)}
 COMMANDS = {
     "npm": ("npm", "npx"), "go": ("go",), "pnpm": ("pnpm",),
     "uv": ("uv",), "pip": ("pip", "pip3"), "brew": ("brew",),
@@ -32,7 +33,8 @@ COMMANDS = {
 ROUTES = {
     "npm": {"npm_config_cache": "npm"},
     "go": {"GOCACHE": "go-build", "GOMODCACHE": "go-mod"},
-    "pnpm": {"npm_config_cache_dir": "pnpm"},
+    # A project can switch majors after startup (packageManager, -C, exec).
+    "pnpm": {"npm_config_cache_dir": "pnpm", "PNPM_CONFIG_CACHE_DIR": "pnpm"},
     "uv": {"UV_CACHE_DIR": "uv"},
     "pip": {"PIP_CACHE_DIR": "pip"},
     "brew": {"HOMEBREW_CACHE": "Homebrew"},
@@ -116,6 +118,65 @@ def size_of(path: Path):
         return None
 
 
+def latest_write(path: Path):
+    """Most recent regular file mtime, including nested caches, without following links."""
+    newest = None
+    pending = [path]
+    while pending:
+        folder = pending.pop()
+        try:
+            if os.path.islink(folder):
+                continue
+            with os.scandir(folder) as entries:
+                for item in entries:
+                    if item.is_dir(follow_symlinks=False):
+                        pending.append(item.path)
+                    elif item.is_file(follow_symlinks=False):
+                        stamp = item.stat(follow_symlinks=False).st_mtime
+                        if newest is None or stamp > newest:
+                            newest = stamp
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return None
+    return dt.datetime.fromtimestamp(newest).astimezone().isoformat(timespec="seconds") if newest is not None else None
+
+
+def lock_owners(path):
+    """Best-effort diagnostics only. Never log arbitrary arguments or environment variables."""
+    def query(*args):
+        return subprocess.run(args, capture_output=True, text=True, errors="replace",
+                              timeout=3).stdout.strip()
+
+    lines = []
+    try:
+        ids = query("/usr/sbin/lsof", "-nP", "-Fp", str(path)).splitlines()
+        for item in ids:
+            if not re.fullmatch(r"p\d+", item) or int(item[1:]) == os.getpid():
+                continue
+            pid = item[1:]
+            info = query("/bin/ps", "-ww", "-p", pid, "-o", "etime=,command=").split(None, 1)
+            if len(info) < 2:
+                continue
+            elapsed, command = info
+            cwd = query("/usr/sbin/lsof", "-nP", "-a", "-p", pid, "-d", "cwd", "-Fn")
+            directory = next((x[1:] for x in cwd.splitlines() if x.startswith("n/")), "?")
+            # Keep the action and recognizable subcommands, omit paths, options and secrets.
+            action = re.search(r"\bdevcache(?:\.py)?\s+(?:--home .*? )?(run|exec|copy|clean|setup|enable|disable|uninstall)\b(.*)", command)
+            label = "devcache"
+            if action:
+                label += " " + action[1]
+                for word in action[2].split()[:6]:
+                    if word not in {*COMMANDS, "npx", "pip3", "run", "python", "python3", "-m", "pytest",
+                                    "exec", "test", "build", "typecheck", "install", "sync", "dev", "vet"}:
+                        break
+                    label += " " + word
+            lines.append(f"  PID {pid}  {label}  已运行 {elapsed}  工作目录 {directory}")
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return "\n".join(lines)
+
+
 class Disks:
     def call(self, *args):
         try:
@@ -190,15 +251,22 @@ class App:
                 entries.append(entry)
         return shutil.which(command, path=os.pathsep.join(entries))
 
-    def probe(self, command, *args):
+    def probe(self, command, *args, cwd=None):
         executable = self.real_path(command)
         if not executable:
             raise Error("命令未安装或当前 PATH 不可见")
         env = dict(self.env, COREPACK_ENABLE_NETWORK="0", HOMEBREW_NO_AUTO_UPDATE="1",
                    HOMEBREW_NO_ANALYTICS="1", GOTOOLCHAIN="local", NO_COLOR="1")
+        if Path(command).name == "pnpm":
+            env.update(npm_config_offline="true", PNPM_CONFIG_OFFLINE="true")
         try:
-            cp = subprocess.run([executable, *args], env=env, cwd=self.home,
-                                capture_output=True, text=True, timeout=12)
+            with contextlib.ExitStack() as stack:
+                if Path(command).name == "npm":
+                    # A read-only scan must not create or rotate the user's npm debug logs.
+                    logs = stack.enter_context(tempfile.TemporaryDirectory(prefix="devcache-npm-"))
+                    env.update(npm_config_logs_dir=logs, npm_config_logs_max="0")
+                cp = subprocess.run([executable, *args], env=env, cwd=cwd or self.home,
+                                    capture_output=True, text=True, timeout=12)
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise Error("工具启动失败或缓存查询超时") from exc
         if cp.returncode:
@@ -236,14 +304,14 @@ class App:
                 targets = [("npm", "npm_config_cache", self.probe("npm", "config", "get", "cache"))]
             elif tool == "pnpm":
                 row["version"] = self.probe("pnpm", "--version")
-                # This adapter has been checked against pnpm 10. Never guess a new major's layout.
-                if row["version"].split(".")[0] != "10":
-                    raise Error("本版仅验证 pnpm 10 的 cacheDir；其他版本暂不提供切换")
+                major = row["version"].split(".")[0]
+                if major not in SUPPORTED_MAJORS["pnpm"]:
+                    raise Error("本版仅验证 pnpm 10/11 的 cacheDir；其他版本暂不提供切换")
                 path = self.probe("pnpm", "config", "get", "cache-dir")
                 if path in ("undefined", "null", ""):
                     path = str(Path(self.env.get("XDG_CACHE_HOME",
                                     str(self.home / "Library/Caches"))) / "pnpm")
-                targets = [("pnpm", "npm_config_cache_dir", path)]
+                targets = [("pnpm", "PNPM_CONFIG_CACHE_DIR" if major == "11" else "npm_config_cache_dir", path)]
                 row["note"] = "仅迁移 cacheDir；store 和现有项目 node_modules 保留，避免 store 绑定冲突。"
                 row["store"] = self.probe("pnpm", "store", "path")
             elif tool == "uv":
@@ -255,7 +323,7 @@ class App:
                 targets = [("Homebrew", "HOMEBREW_CACHE", self.probe("brew", "--cache"))]
             elif tool == "yarn":
                 version = self.probe("yarn", "--version")
-                if version.split(".")[0] != "1":
+                if version.split(".")[0] not in SUPPORTED_MAJORS["yarn"]:
                     raise Error("Yarn 2+ 的 PnP 可能直接依赖缓存文件；本版仅支持 Yarn Classic")
                 path = Path(self.probe("yarn", "cache", "dir"))
                 # Classic appends a format version (e.g. v6) to YARN_CACHE_FOLDER.
@@ -286,13 +354,33 @@ class App:
         return [available[name] for name in names]
 
     @contextlib.contextmanager
-    def lock(self, exclusive=False):
+    def lock(self, exclusive=False, resource="activity"):
         self.state.mkdir(parents=True, exist_ok=True)
-        with (self.state / "activity.lock").open("a") as f:
+        path = self.state / (resource + ".lock")
+        with path.open("a") as f:
             try:
                 fcntl.flock(f, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
             except BlockingIOError as exc:
-                raise Error("已有受管理命令/缓存维护正在运行，请结束后重试。") from exc
+                label = ("全局配置" if resource == "activity" else
+                         resource.replace("internal-", "内盘 ").replace("external-", "外盘 "))
+                owners = lock_owners(path)
+                raise Error(f"{label} 正被使用，请等相关任务结束后重试。" +
+                            (f"\n{owners}" if owners else f" 可用 lsof {shlex.quote(str(path))} 查看。")) from exc
+            yield
+
+    @contextlib.contextmanager
+    def cache_locks(self, resources, exclusive=False):
+        # Acquire the complete set before changing any cache. Never unlink lock files.
+        with contextlib.ExitStack() as stack:
+            for disk, tool in sorted(set(resources)):
+                stack.enter_context(self.lock(exclusive, f"{disk}-{tool}"))
+            yield
+
+    @contextlib.contextmanager
+    def maintenance(self, rows, *, copy=False):
+        disks = ("internal", "external") if copy else ("internal",)
+        resources = [(disk, row["id"]) for row in rows for disk in disks]
+        with self.lock(), self.cache_locks(resources, exclusive=True):
             yield
 
     def external_root(self, config, initialize=False):
@@ -428,15 +516,18 @@ class App:
         except Error:
             print("devcache: 配置不可用，按原工具配置执行。", file=sys.stderr)
             config = {"mode": "internal", "tools": [], "disk": None}
-        tool = next((k for k, aliases in COMMANDS.items() if command in aliases), None)
-        selected = config["tools"] if all_tools else ([tool] if tool in config["tools"] else [])
+        tool = next((k for k, aliases in COMMANDS.items() if Path(command).name in aliases), None)
+        managed = set(config["tools"]) if all_tools else set()
+        if tool:
+            managed.add(tool)
+        selected = managed.intersection(config["tools"])
         # A version manager may switch to a different major after setup. Do not
         # route a new pnpm/Yarn layout merely because the old one was enabled.
-        selected = list(selected)
-        for name, major in (("pnpm", "10"), ("yarn", "1")):
+        for name, majors in SUPPORTED_MAJORS.items():
             if name in selected:
                 try:
-                    compatible = self.probe(name, "--version").split(".")[0] == major
+                    probe = command if name == tool else name
+                    compatible = self.probe(probe, "--version", cwd=Path.cwd()).split(".")[0] in majors
                 except Error:
                     compatible = False
                 if not compatible:
@@ -444,26 +535,48 @@ class App:
         with self.lock():
             root, reason = self.effective(config) if selected else (None, "未管理")
             overrides = {}
-            if root:
-                for name in selected:
-                    if any(self.real_path(alias) for alias in COMMANDS[name]):
-                        overrides.update({key: str(root / leaf) for key, leaf in ROUTES[name].items()})
-            env = routed_environment(self.env, overrides)
-            if self.env.get("DEVCACHE_VERBOSE") == "1":
-                print(f"devcache: {'external' if root else 'internal'}；{reason}", file=sys.stderr)
-            process = subprocess.Popen([executable, *argv[1:]], env=env)
-            previous = {}
-            def forward(signum, _frame):
-                if process.poll() is None:
-                    process.send_signal(signum)
-            try:
-                for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-                    previous[sig] = signal.signal(sig, forward)
-                code = process.wait()
-            finally:
-                for sig, handler in previous.items():
-                    signal.signal(sig, handler)
-            return code if code >= 0 else 128 - code
+            resources = set()
+            cli_cache = any(arg.split("=", 1)[0] in ("--cache", "--cache-dir", "--cache-folder")
+                            for arg in argv[1:])
+            for name in managed:
+                if not root or name not in selected or (name != tool and not any(
+                        self.real_path(c) for c in COMMANDS[name])):
+                    resources.add(("internal", name))
+                    continue
+                for key, leaf in ROUTES[name].items():
+                    # Respect isolated Go builds that explicitly select their own directories.
+                    if name == "go" and self.env.get(key) and self.env[key] != str(root / leaf):
+                        resources.add(("internal", name))
+                        continue
+                    overrides[key] = str(root / leaf)
+                    resources.add(("external", name))
+                # CLI cache overrides can outrank the environment. Protect both sides.
+                if cli_cache:
+                    resources.add(("internal", name))
+            with self.cache_locks(resources):
+                env = routed_environment(self.env, overrides)
+                if self.env.get("DEVCACHE_VERBOSE") == "1":
+                    if root and any(side == "internal" for side, _ in resources):
+                        reason += "；部分缓存沿用原配置或显式参数，保留内盘保护"
+                    print(f"devcache: {'external' if overrides else 'internal'}；{reason}", file=sys.stderr)
+                return self.execute([executable, *argv[1:]], env)
+
+    @staticmethod
+    def execute(argv, env):
+        process = subprocess.Popen(argv, env=env)
+        previous = {}
+
+        def forward(signum, _frame):
+            if process.poll() is None:
+                process.send_signal(signum)
+        try:
+            for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                previous[sig] = signal.signal(sig, forward)
+            code = process.wait()
+        finally:
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
+        return code if code >= 0 else 128 - code
 
     def report(self, sizes=False, as_json=False, scan_only=False):
         config = self.load()
@@ -473,8 +586,11 @@ class App:
             row["enabled"] = row["id"] in config["tools"] and row["available"]
             for target in row["targets"]:
                 target["effective"] = str(root / target["key"]) if root and row["enabled"] else target["path"]
+                if row["id"] == "go" and self.env.get(target["env"]):
+                    target["effective"] = self.env[target["env"]]
                 if sizes:
                     target["internal_bytes"] = size_of(Path(target["path"]))
+                    target["internal_last_write"] = latest_write(Path(target["path"]))
                     target["external_bytes"] = size_of(root / target["key"]) if root else None
         notes = [{"id": name, "note": note, "switchable": False}
                  for name, note in INFO_ONLY.items() if self.real_path(name)]
@@ -495,7 +611,8 @@ class App:
             flag = "启用" if row["enabled"] else "停用"
             print(f"  {row['id']:<7} [{flag}] {row['executable']}")
             for target in row["targets"]:
-                amount = f"  内盘 {human_size(target['internal_bytes'])}" if sizes else ""
+                amount = (f"  内盘 {human_size(target['internal_bytes'])}"
+                          f"  最近写入 {target['internal_last_write'] or '无记录'}") if sizes else ""
                 print(f"    {target['key']:<10} {target['path']}{amount}")
                 if target["effective"] != target["path"]:
                     print(f"      → {target['effective']}")
@@ -556,15 +673,17 @@ class App:
         targets = [(row, target, self.safe_source(target)) for row in rows for target in row["targets"]]
         print("将清理以下内盘缓存（不会删除工具本体、项目或外盘缓存）：")
         for row, target, path in targets:
-            print(f"  {row['id']}/{target['key']}  {human_size(size_of(path))}  {path}")
-        print("npm 仅清理 _cacache、_npx、_logs；其他文件保留。")
+            print(f"  {row['id']}/{target['key']}  {human_size(size_of(path))}  {path}"
+                  f"  最近写入 {latest_write(path) or '无记录'}")
+        if any(row["id"] == "npm" for row in rows):
+            print("npm 仅清理 _cacache、_npx、_logs；其他文件保留。")
         if dry_run:
             print("仅预览，未清理任何文件。")
             return
-        if not self.confirm("请先停止安装/编译任务。清理后缺失依赖可能需要联网下载。继续？", yes):
+        if not self.confirm("请先停止使用上述内盘缓存的任务。清理后缺失依赖可能需要联网下载。继续？", yes):
             print("已取消。")
             return
-        with self.lock(exclusive=True):
+        with self.maintenance(rows):
             for row, target, path in targets:
                 # Revalidate after confirmation rather than trusting the preview.
                 self.safe_source(target)
@@ -605,7 +724,7 @@ class App:
         config = self.load()
         # Copy can also prepare a detected tool that is currently disabled.
         config["tools"] = list(dict.fromkeys(config["tools"] + [r["id"] for r in rows]))
-        with self.lock(exclusive=True):
+        with self.maintenance(rows, copy=True):
             root = self.external_root(config)
             for row in rows:
                 for target in row["targets"]:
@@ -675,8 +794,17 @@ class App:
             existing = self.launcher.read_text()
             if "# devcache launcher" not in existing and "devcache/app/devcache.py" not in existing:
                 raise Error(f"{self.launcher} 已存在且不属于 devcache，未覆盖。")
-        rows = self.scan()
         data_dir = self.home / ".local/share/devcache"
+        manifest = data_dir / "install.json"
+        # A v0.1 process has no per-tool locks. Do not switch the launcher while
+        # one is still running, or a new clean could miss an old internal reader.
+        legacy = self.launcher.exists() and (
+            not manifest.exists() or json.loads(manifest.read_text()).get("version") == "0.1.0")
+        with self.lock(exclusive=legacy):
+            self.install_files(data_dir, no_shell)
+
+    def install_files(self, data_dir, no_shell):
+        rows = self.scan()
         if getattr(sys, "frozen", False):
             bundle = Path(sys.executable).parent
             if not (bundle / "_internal").is_dir():
@@ -714,29 +842,39 @@ class App:
             print(f"已安装：{self.launcher}（未修改 shell 配置）")
             print("请将 ~/.local/bin 加入 PATH，或使用上述完整路径运行。")
             return
-        rc = self.home / ".zshrc"
+        shell = shlex.quote(str(self.shell_path))
+        self.shell_block(".zshrc", f"[[ -r {shell} ]] && source {shell}")
+        # zsh -lc does not load .zshrc. Install just the Go function here, never
+        # prompt hooks or a PATH rewrite. Only wrap Go when the shim is enabled.
+        go = shlex.quote(str(self.shims / "go"))
+        self.shell_block(".zshenv", (
+            f"if [[ ! -o interactive && -x {go} ]] && (( ! $+functions[go] )); then\n"
+            f'  function go {{ {go} "$@"; }}\n'
+            "fi"
+        ))
+        print(f"已安装：{self.launcher}")
+        print(f"新终端自动生效；当前终端运行：source {shell}")
+
+    def shell_block(self, filename, content=None):
+        rc = self.home / filename
         old = rc.read_text() if rc.exists() else ""
-        block = f'{START}\n[[ -r {shlex.quote(str(self.shell_path))} ]] && source {shlex.quote(str(self.shell_path))}\n{END}\n'
         pattern = re.compile(re.escape(START) + r"\n.*?" + re.escape(END) + r"\n?", re.S)
-        updated = pattern.sub(lambda _: block, old) if START in old else old.rstrip("\n") + "\n\n" + block
+        if content is None:
+            updated = pattern.sub("", old)
+        else:
+            block = f"{START}\n{content}\n{END}\n"
+            updated = pattern.sub(lambda _: block, old) if START in old else old.rstrip("\n") + "\n\n" + block
         if updated != old:
             stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
-            backup = self.state / "backups" / f"zshrc-{stamp}"
+            backup = self.state / "backups" / f"{filename[1:]}-{stamp}"
             atomic_write(backup, old)
             atomic_write(rc.resolve() if rc.is_symlink() else rc, updated,
                          rc.stat().st_mode & 0o777 if rc.exists() else 0o644)
-            print(f"zshrc 已备份：{backup}")
-        print(f"已安装：{self.launcher}")
-        print(f"新终端自动生效；当前终端运行：source {shlex.quote(str(self.shell_path))}")
+            print(f"{filename} 已备份：{backup}")
 
     def uninstall(self, purge=False):
-        rc = self.home / ".zshrc"
-        if rc.exists():
-            old = rc.read_text()
-            updated = re.sub(re.escape(START) + r"\n.*?" + re.escape(END) + r"\n?", "", old, flags=re.S)
-            if updated != old:
-                atomic_write(self.state / "backups" / f"zshrc-uninstall-{dt.datetime.now():%Y%m%d-%H%M%S}", old)
-                atomic_write(rc.resolve() if rc.is_symlink() else rc, updated, rc.stat().st_mode & 0o777)
+        self.shell_block(".zshrc")
+        self.shell_block(".zshenv")
         config = self.load()
         config["mode"] = "internal"
         self.save(config)
